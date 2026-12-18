@@ -1,6 +1,7 @@
 from einops.layers.torch import Rearrange
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 
 import boltz.model.layers.initialize as init
 
@@ -116,6 +117,87 @@ class AttentionPairBias(nn.Module):
 
         g = self.proj_g(s).sigmoid()
 
+        attn_bias = (z + (1 - mask[:, None, None]) * -self.inf).to(q.dtype)
+        o = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            attn_mask=attn_bias,
+        )
+        o = o.transpose(1, 2).reshape(B, -1, self.c_s)
+
+        # with torch.autocast("cuda", enabled=False):
+        #     # Compute attention weights
+        #     attn = torch.einsum("bihd,bjhd->bhij", q.float(), k.float())
+        #     attn = attn / (self.head_dim**0.5) + z.float()
+        #     attn = attn + (1 - mask[:, None, None].float()) * -self.inf
+        #     attn = attn.softmax(dim=-1)
+
+        #     # Compute output
+        #     o = torch.einsum("bhij,bjhd->bihd", attn, v.float()).to(v.dtype)
+
+        o = o.reshape(B, -1, self.c_s)
+        o = self.proj_o(g * o)
+
+        return o
+
+    def forward_old(
+        self,
+        s: Tensor,
+        z: Tensor,
+        mask: Tensor,
+        multiplicity: int = 1,
+        to_keys=None,
+        model_cache=None,
+    ) -> Tensor:
+        """Forward pass.
+
+        Parameters
+        ----------
+        s : torch.Tensor
+            The input sequence tensor (B, S, D)
+        z : torch.Tensor
+            The input pairwise tensor (B, N, N, D)
+        mask : torch.Tensor
+            The pairwise mask tensor (B, N, N)
+        multiplicity : int, optional
+            The diffusion batch size, by default 1
+
+        Returns
+        -------
+        torch.Tensor
+            The output sequence tensor.
+
+        """
+        B = s.shape[0]
+
+        # Layer norms
+        if self.initial_norm:
+            s = self.norm_s(s)
+
+        if to_keys is not None:
+            k_in = to_keys(s)
+            mask = to_keys(mask.unsqueeze(-1)).squeeze(-1)
+        else:
+            k_in = s
+
+        # Compute projections
+        q = self.proj_q(s).view(B, -1, self.num_heads, self.head_dim)
+        k = self.proj_k(k_in).view(B, -1, self.num_heads, self.head_dim)
+        v = self.proj_v(k_in).view(B, -1, self.num_heads, self.head_dim)
+
+        # Caching z projection during diffusion roll-out
+        if model_cache is None or "z" not in model_cache:
+            z = self.proj_z(z)
+
+            if model_cache is not None:
+                model_cache["z"] = z
+        else:
+            z = model_cache["z"]
+        z = z.repeat_interleave(multiplicity, 0)
+
+        g = self.proj_g(s).sigmoid()
+
         with torch.autocast("cuda", enabled=False):
             # Compute attention weights
             attn = torch.einsum("bihd,bjhd->bhij", q.float(), k.float())
@@ -125,6 +207,7 @@ class AttentionPairBias(nn.Module):
 
             # Compute output
             o = torch.einsum("bhij,bjhd->bihd", attn, v.float()).to(v.dtype)
+
         o = o.reshape(B, -1, self.c_s)
         o = self.proj_o(g * o)
 
