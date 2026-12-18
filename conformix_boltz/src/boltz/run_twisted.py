@@ -1,4 +1,4 @@
-from boltz.utils.profiler import begin_imports, end_imports, time_stage
+from boltz.utils.profiler import begin_imports, end_imports, print_report, time_stage
 
 begin_imports(__name__)
 import pickle
@@ -1141,4 +1141,7 @@ def predict(
 
 
 if __name__ == "__main__":
-    cli()
+    try:
+        cli()
+    finally:
+        print_report()

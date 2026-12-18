@@ -27,7 +27,7 @@ Example Usage:
        --samples_per_target 5 \
        --twist_strength 20.0
 """
-from boltz.utils.profiler import begin_imports, end_imports, time_stage
+from boltz.utils.profiler import begin_imports, end_imports, print_report, time_stage
 
 begin_imports(__name__)
 import argparse
@@ -194,7 +194,11 @@ def main():
                 output_dir=filter_out)
     print("\nSamples filtered and sorted.")
     print(f"Results saved in: {filter_out}")
+    print_report()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        print_report()

@@ -157,7 +157,7 @@ class _StageProfiler:
         if not self.stats:
             return
         text, payload = self.format_report()
-        print(text, file=sys.stderr, flush=True)
+        print(text, file=sys.stdout, flush=True)
         json_path = os.environ.get("BOLTZ_PROFILE_JSON", "").strip()
         if json_path:
             try:
