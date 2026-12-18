@@ -125,17 +125,34 @@ def outputs_match(
         rmsd_a = float(mdtraj.rmsd(a, b)[0] * 10.0)  # nm -> Angstroms
         worst_rmsd = max(worst_rmsd, rmsd_a)
 
-    # Generic numeric diff over all .npz arrays
-    orig_npzs = {_norm_rel(p, orig_dir): p for p in sorted(orig_dir.rglob("*.npz"))}
-    opt_npzs = {_norm_rel(p, opt_dir): p for p in sorted(opt_dir.rglob("*.npz"))}
+    # Generic numeric diff over prediction .npz arrays
+    orig_npzs = {
+        _norm_rel(p, orig_dir): p
+        for p in sorted(orig_dir.rglob("*.npz"))
+        if "processed" not in p.relative_to(orig_dir).parts
+    }
+    opt_npzs = {
+        _norm_rel(p, opt_dir): p
+        for p in sorted(opt_dir.rglob("*.npz"))
+        if "processed" not in p.relative_to(opt_dir).parts
+    }
     worst_npz = 0.0
     for key in orig_npzs:
         if key not in opt_npzs:
             continue
-        da, db = np.load(orig_npzs[key]), np.load(opt_npzs[key])
-        for arr_k in da.files:
-            if arr_k in db.files and da[arr_k].shape == db[arr_k].shape:
-                worst_npz = max(worst_npz, float(np.max(np.abs(da[arr_k] - db[arr_k]))))
+        with np.load(orig_npzs[key]) as da, np.load(opt_npzs[key]) as db:
+            for arr_k in da.files:
+                if arr_k not in db.files:
+                    continue
+                a, b = da[arr_k], db[arr_k]
+                if a.shape != b.shape or a.size == 0:
+                    continue
+                if not (np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)):
+                    continue
+                worst_npz = max(
+                    worst_npz,
+                    float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))),
+                )
 
     ok = (worst_rmsd <= max_rmsd) and (worst_npz <= max_num_err)
     return ok, f"rmsd={worst_rmsd:.3f}A npz_err={worst_npz:.4f}"
