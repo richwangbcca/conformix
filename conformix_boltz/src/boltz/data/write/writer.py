@@ -16,6 +16,7 @@ from boltz.data.types import (
 )
 from boltz.data.write.mmcif import to_mmcif
 from boltz.data.write.pdb import to_pdb
+from boltz.utils.profiler import time_stage
 
 
 class BoltzWriter(BasePredictionWriter):
@@ -61,6 +62,31 @@ class BoltzWriter(BasePredictionWriter):
         rmsd: list[float] = None,  # noqa: ARG002
     ) -> None:
         """Write the predictions to disk."""
+        with time_stage("writer.write_on_batch_end", sync_cuda=False):
+            return self._write_on_batch_end_impl(
+                trainer=trainer,
+                pl_module=pl_module,
+                prediction=prediction,
+                batch_indices=batch_indices,
+                batch=batch,
+                batch_idx=batch_idx,
+                dataloader_idx=dataloader_idx,
+                input_dict=input_dict,
+                rmsd=rmsd,
+            )
+
+    def _write_on_batch_end_impl(
+        self,
+        trainer: Trainer,  # noqa: ARG002
+        pl_module: LightningModule,  # noqa: ARG002
+        prediction: dict[str, Tensor],
+        batch_indices: list[int],  # noqa: ARG002
+        batch: dict[str, Tensor],
+        batch_idx: int,  # noqa: ARG002
+        dataloader_idx: int,  # noqa: ARG002
+        input_dict: dict[str, Tensor] = {},  # noqa: ARG002
+        rmsd: list[float] = None,  # noqa: ARG002
+    ) -> None:
         if prediction["exception"]:
             self.failed += 1
             return

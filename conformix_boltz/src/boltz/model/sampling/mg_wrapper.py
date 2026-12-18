@@ -7,6 +7,7 @@ from math import sqrt
 from boltz.model.loss.diffusion import (
     weighted_rigid_align,
 )
+from boltz.utils.profiler import time_stage
 
 class ModelMeanType(enum.Enum):
     """
@@ -144,25 +145,27 @@ class TwistedDDPM:
 
         atom_coords_noisy = atom_coords + noise
 
-        atom_coords_denoised = self.denoise_fn(
-            atom_pos=atom_coords_noisy,
-            t_hat=t_hat,
-            multiplicity=atom_coords.shape[0], # allow batching
-        )
+        with time_stage("denoise_fwd"):
+            atom_coords_denoised = self.denoise_fn(
+                atom_pos=atom_coords_noisy,
+                t_hat=t_hat,
+                multiplicity=atom_coords.shape[0], # allow batching
+            )
         
         if self.alignment_reverse_diff:
-            with th.autocast("cuda", enabled=False):
-                try:
-                    atom_coords_noisy = weighted_rigid_align(
-                        atom_coords_noisy.float(),
-                        atom_coords_denoised.float(),
-                        atom_mask.float(),
-                        atom_mask.float(),
-                    )
-                except:
-                    import ipdb; ipdb.set_trace()
+            with time_stage("rigid_align"):
+                with th.autocast("cuda", enabled=False):
+                    try:
+                        atom_coords_noisy = weighted_rigid_align(
+                            atom_coords_noisy.float(),
+                            atom_coords_denoised.float(),
+                            atom_mask.float(),
+                            atom_mask.float(),
+                        )
+                    except:
+                        import ipdb; ipdb.set_trace()
 
-            atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
+                atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
 
         s_k = (atom_coords_noisy - atom_coords_denoised) / t_hat # -1 * TDS score fn
 
@@ -379,10 +382,12 @@ class TwistedDDPM:
         with th.enable_grad(), th.inference_mode(False):
             for xt_batch, atom_mask_batch in zip(xt_batches, atom_mask_batches):
                 xt_batch = xt_batch.to(xt.device).requires_grad_() 
-                out = self.p_trans_model(xtp1=xt_batch, atom_mask=atom_mask_batch, t=t-1, clip_denoised=False, 
-                                        model_kwargs=model_kwargs)
+                with time_stage("p_trans_model"):
+                    out = self.p_trans_model(xtp1=xt_batch, atom_mask=atom_mask_batch, t=t-1, clip_denoised=False, 
+                                            model_kwargs=model_kwargs)
                 
-                log_potential_xt_batch, grad_log_potential_xt_batch = self.classifier_prob_fn(xt=xt_batch, x0_hat=out['pred_xstart'], t=t, atom_mask=self.atom_mask)
+                with time_stage("twist_grad_bwd"):
+                    log_potential_xt_batch, grad_log_potential_xt_batch = self.classifier_prob_fn(xt=xt_batch, x0_hat=out['pred_xstart'], t=t, atom_mask=self.atom_mask)
                 assert grad_log_potential_xt_batch.shape == xt_batch.shape
                 assert log_potential_xt_batch.shape == (xt_batch.shape[0],)
 

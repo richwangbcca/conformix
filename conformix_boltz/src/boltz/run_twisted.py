@@ -1,3 +1,6 @@
+from boltz.utils.profiler import begin_imports, end_imports, time_stage
+
+begin_imports(__name__)
 import pickle
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -31,6 +34,8 @@ from typing import Union, List, Optional, Literal
 import pymol
 from pymol import cmd
 import glob
+
+end_imports(__name__)
 
 CCD_URL = "https://huggingface.co/boltz-community/boltz-1/resolve/main/ccd.pkl"
 MODEL_URL = (
@@ -289,8 +294,9 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
     predictions_dir.mkdir(parents=True, exist_ok=True)
 
     # Load CCD
-    with ccd_path.open("rb") as file:
-        ccd = pickle.load(file)  # noqa: S301
+    with time_stage("ccd_pickle_load", sync_cuda=False):
+        with ccd_path.open("rb") as file:
+            ccd = pickle.load(file)  # noqa: S301
 
     # Parse input data
     records: list[Record] = []
@@ -336,13 +342,14 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
         if to_generate:
             msg = f"Generating MSA for {path} with {len(to_generate)} protein entities."
             click.echo(msg)
-            compute_msa(
-                data=to_generate,
-                target_id=target_id,
-                msa_dir=msa_dir,
-                msa_server_url=msa_server_url,
-                msa_pairing_strategy=msa_pairing_strategy,
-            )
+            with time_stage("compute_msa_server", sync_cuda=False):
+                compute_msa(
+                    data=to_generate,
+                    target_id=target_id,
+                    msa_dir=msa_dir,
+                    msa_server_url=msa_server_url,
+                    msa_pairing_strategy=msa_pairing_strategy,
+                )
 
         # Parse MSA data
         msas = sorted({c.msa_id for c in target.record.chains if c.msa_id != -1})
@@ -358,20 +365,21 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
             processed = processed_msa_dir / f"{target_id}_{msa_idx}.npz"
             msa_id_map[msa_id] = f"{target_id}_{msa_idx}"
             if not processed.exists():
-                # Parse A3M
-                if msa_path.suffix == ".a3m":
-                    msa: MSA = parse_a3m(
-                        msa_path,
-                        taxonomy=None,
-                        max_seqs=max_msa_seqs,
-                    )
-                elif msa_path.suffix == ".csv":
-                    msa: MSA = parse_csv(msa_path, max_seqs=max_msa_seqs)
-                else:
-                    msg = f"MSA file {msa_path} not supported, only a3m or csv."
-                    raise RuntimeError(msg)
+                with time_stage("parse_and_dump_msa", sync_cuda=False):
+                    # Parse A3M
+                    if msa_path.suffix == ".a3m":
+                        msa: MSA = parse_a3m(
+                            msa_path,
+                            taxonomy=None,
+                            max_seqs=max_msa_seqs,
+                        )
+                    elif msa_path.suffix == ".csv":
+                        msa: MSA = parse_csv(msa_path, max_seqs=max_msa_seqs)
+                    else:
+                        msg = f"MSA file {msa_path} not supported, only a3m or csv."
+                        raise RuntimeError(msg)
 
-                msa.dump(processed)
+                    msa.dump(processed)
 
         # Modify records to point to processed MSA
         for c in target.record.chains:
@@ -776,14 +784,15 @@ def predict(
 
     # Process inputs
     ccd_path = cache / "ccd.pkl"
-    process_inputs(
-        data=data,
-        out_dir=out_dir,
-        ccd_path=ccd_path,
-        use_msa_server=use_msa_server,
-        msa_server_url=msa_server_url,
-        msa_pairing_strategy=msa_pairing_strategy,
-    )
+    with time_stage("twisted.process_inputs", sync_cuda=False):
+        process_inputs(
+            data=data,
+            out_dir=out_dir,
+            ccd_path=ccd_path,
+            use_msa_server=use_msa_server,
+            msa_server_url=msa_server_url,
+            msa_pairing_strategy=msa_pairing_strategy,
+        )
 
     # Load processed data
     processed_dir = out_dir / "processed"
@@ -815,14 +824,15 @@ def predict(
         "conformix": conformix,
     }
     if not model_module:
-        model_module: Boltz1 = Boltz1.load_from_checkpoint(
-            checkpoint,
-            strict=True,
-            predict_args=predict_args,
-            map_location="cpu",
-            diffusion_process_args=asdict(BoltzDiffusionParams()),
-            ema=False,
-        )
+        with time_stage("twisted.load_checkpoint", sync_cuda=False):
+            model_module: Boltz1 = Boltz1.load_from_checkpoint(
+                checkpoint,
+                strict=True,
+                predict_args=predict_args,
+                map_location="cpu",
+                diffusion_process_args=asdict(BoltzDiffusionParams()),
+                ema=False,
+            )
 
     model_module.confidence_module.use_s_diffusion = False
     model_module.accumulate_token_repr = False
@@ -837,7 +847,8 @@ def predict(
     tstart_values = [int(x) for x in tstart_step.split(",")]
     tstop_values = [int(x) for x in tstop_step.split(",")]
 
-    untwisted_coords, region_mask, ss_atom_mask = get_secondary_structure_region_masks(input_cif, subset_residues)
+    with time_stage("twisted.ss_region_masks", sync_cuda=False):
+        untwisted_coords, region_mask, ss_atom_mask = get_secondary_structure_region_masks(input_cif, subset_residues)
     
     desc_string = "rmsd"
     twisting_mask = ss_atom_mask
@@ -854,21 +865,23 @@ def predict(
 
     # Move model to the correct device
     device = torch.device('cuda' if accelerator == 'gpu' else accelerator)
-    model_module.to(device)
+    with time_stage("twisted.model_to_device"):
+        model_module.to(device)
 
     for batch in tqdm(data_module.predict_dataloader()):
         # Run through the model once so we can collect the inputs to the sample function
         batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float32):
-            out = model_module(
-                batch,
-                recycling_steps=recycling_steps,
-                num_sampling_steps=sampling_steps,
-                diffusion_samples=1,
-                run_confidence_sequentially=True,
-                conformix=False,
-                save_diff_inputs=True
-            )
+        with time_stage("twisted.collect_trunk_inputs"):
+            with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float32):
+                out = model_module(
+                    batch,
+                    recycling_steps=recycling_steps,
+                    num_sampling_steps=sampling_steps,
+                    diffusion_samples=1,
+                    run_confidence_sequentially=True,
+                    conformix=False,
+                    save_diff_inputs=True
+                )
 
             # Collect inputs to the sample function
             sample_inputs = {
@@ -978,30 +991,32 @@ def predict(
         def sample_step(sample_inputs, twist_fn_, pdistogram):
             try:
                 with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.float32):
-                    sample_out = model_module.structure_module.sample_twisted(
-                        **sample_inputs,
-                        twist_fn=twist_fn_,
-                        ess_threshold=ess_threshold
-                    )
+                    with time_stage("twisted.sample_twisted"):
+                        sample_out = model_module.structure_module.sample_twisted(
+                            **sample_inputs,
+                            twist_fn=twist_fn_,
+                            ess_threshold=ess_threshold
+                        )
 
                     # Compute confidence scores
-                    sample_out.update(
-                        model_module.confidence_module(
-                            s_inputs=sample_inputs["s_inputs"].detach(),
-                            s=sample_inputs["s_trunk"].detach(),
-                            z=sample_inputs["z_trunk"].detach(),
-                            s_diffusion=(
-                                sample_out["diff_token_repr"]
-                                if model_module.confidence_module.use_s_diffusion
-                                else None
-                            ),
-                            x_pred=sample_out["sample_atom_coords"].detach(),
-                            feats=sample_inputs["feats"],
-                            pred_distogram_logits=pdistogram.detach(),
-                            multiplicity=diffusion_samples,
-                            run_sequentially=True,
+                    with time_stage("twisted.confidence_module"):
+                        sample_out.update(
+                            model_module.confidence_module(
+                                s_inputs=sample_inputs["s_inputs"].detach(),
+                                s=sample_inputs["s_trunk"].detach(),
+                                z=sample_inputs["z_trunk"].detach(),
+                                s_diffusion=(
+                                    sample_out["diff_token_repr"]
+                                    if model_module.confidence_module.use_s_diffusion
+                                    else None
+                                ),
+                                x_pred=sample_out["sample_atom_coords"].detach(),
+                                feats=sample_inputs["feats"],
+                                pred_distogram_logits=pdistogram.detach(),
+                                multiplicity=diffusion_samples,
+                                run_sequentially=True,
+                            )
                         )
-                    )
 
                 pred_dict = {"exception": False}
                 pred_dict["masks"] = batch["atom_pad_mask"]
@@ -1063,16 +1078,17 @@ def predict(
                             "subset_residues": subset_residues,
                         }
 
-                        sample_out = sample_step(
-                            sample_inputs,
-                            twist_fn(twist_strength_values[i],
-                                    twist_target_values[j],
-                                    tstart,
-                                    tstop,
-                                    bias_type='rmsd'
-                                    ),
-                            out["pdistogram"]
-                        )
+                        with time_stage("twisted.variation"):
+                            sample_out = sample_step(
+                                sample_inputs,
+                                twist_fn(twist_strength_values[i],
+                                        twist_target_values[j],
+                                        tstart,
+                                        tstop,
+                                        bias_type='rmsd'
+                                        ),
+                                out["pdistogram"]
+                            )
 
                         pred_writer = BoltzWriter(
                             data_dir=processed.targets_dir,

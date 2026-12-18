@@ -1,6 +1,7 @@
 import torch
 import numpy as np 
 from .smc_utils import compute_ess_from_log_w, normalize_log_weights, resampling_function, normalize_weights
+from boltz.utils.profiler import time_stage
 
 
 def smc_FK(M, G, resample_strategy, T, P,  ess_threshold, 
@@ -55,8 +56,10 @@ def smc_FK(M, G, resample_strategy, T, P,  ess_threshold,
 
     for t in time_range:
         # Transition kernel and reweighting
-        xt, extra_vals = M(t=t, xtp1=xtp1, extra_vals=extra_vals, P=P)
-        log_wt, logp_y_given_x0, grad_log_potential_xt = G(t=t, xtp1=xtp1, xt=xt, extra_vals=extra_vals) # unnormalized 
+        with time_stage("smc.M", detailed=True):
+            xt, extra_vals = M(t=t, xtp1=xtp1, extra_vals=extra_vals, P=P)
+        with time_stage("smc.G"):
+            log_wt, logp_y_given_x0, grad_log_potential_xt = G(t=t, xtp1=xtp1, xt=xt, extra_vals=extra_vals) # unnormalized 
         log_w = log_wtp1 + log_wt
 
         # if xt and log_w are tensors detach them.  Otherwise convert to tensors
@@ -70,35 +73,37 @@ def smc_FK(M, G, resample_strategy, T, P,  ess_threshold,
         else:
             log_w = torch.tensor(log_w)
 
-        if log_xt_trace:
-            xt_trace.append(xt.cpu())
-            if xt_trace[-1].shape == grad_log_potential_xt.shape: # true except at the last step
-                grad_log_potential_xt_trace.append(xt_trace[-1] + grad_log_potential_xt.cpu()) # show direction
-        ess_trace.append(compute_ess_from_log_w(log_w).cpu())
-        log_w_trace.append(log_w.cpu())
-        logp_y_given_x0_trace.append(logp_y_given_x0.cpu())
+        with time_stage("smc.trace_to_cpu", detailed=True):
+            if log_xt_trace:
+                xt_trace.append(xt.cpu())
+                if xt_trace[-1].shape == grad_log_potential_xt.shape: # true except at the last step
+                    grad_log_potential_xt_trace.append(xt_trace[-1] + grad_log_potential_xt.cpu()) # show direction
+            ess_trace.append(compute_ess_from_log_w(log_w).cpu())
+            log_w_trace.append(log_w.cpu())
+            logp_y_given_x0_trace.append(logp_y_given_x0.cpu())
 
         assert log_w.shape == (P,), log_w.shape
         
         if t > 0:
-            if ess_threshold == 0:
-                resample_indices = torch.arange(P)
-                log_wtp1 = log_w
-            else:
-                # resample 
-                # line 4 pseudocode
-                resample_indices, is_resampled = resample_fn(log_w)
-                xt = xt[resample_indices]
-                if is_resampled:
-                    # print('resampled')
-                    log_wtp1 = 0 # not accumulating 
-                else: 
-                    log_wtp1_normalized = normalize_log_weights(log_w, dim=0)
-                    log_wtp1 = log_wtp1_normalized + np.log(P) 
+            with time_stage("smc.resample", detailed=True):
+                if ess_threshold == 0:
+                    resample_indices = torch.arange(P)
+                    log_wtp1 = log_w
+                else:
+                    # resample 
+                    # line 4 pseudocode
+                    resample_indices, is_resampled = resample_fn(log_w)
+                    xt = xt[resample_indices]
+                    if is_resampled:
+                        # print('resampled')
+                        log_wtp1 = 0 # not accumulating 
+                    else: 
+                        log_wtp1_normalized = normalize_log_weights(log_w, dim=0)
+                        log_wtp1 = log_wtp1_normalized + np.log(P) 
 
-            extra_vals[('resample_idcs', t)] = resample_indices
-            
-            resample_indices_trace.append(resample_indices)
+                extra_vals[('resample_idcs', t)] = resample_indices
+                
+                resample_indices_trace.append(resample_indices)
 
         xtp1 = xt
 

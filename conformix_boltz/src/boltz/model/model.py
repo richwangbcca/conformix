@@ -36,6 +36,7 @@ from boltz.model.modules.trunk import (
 )
 from boltz.model.modules.utils import ExponentialMovingAverage
 from boltz.model.optim.scheduler import AlphaFoldLRScheduler
+from boltz.utils.profiler import time_stage
 
 
 class Boltz1(LightningModule):
@@ -266,31 +267,57 @@ class Boltz1(LightningModule):
         save_diff_inputs: bool = False, # For sweeps only
         **kwargs,
     ) -> dict[str, Tensor]:
+        with time_stage("model.forward"):
+            return self._forward_impl(
+                feats=feats,
+                recycling_steps=recycling_steps,
+                num_sampling_steps=num_sampling_steps,
+                multiplicity_diffusion_train=multiplicity_diffusion_train,
+                diffusion_samples=diffusion_samples,
+                run_confidence_sequentially=run_confidence_sequentially,
+                conformix=conformix,
+                save_diff_inputs=save_diff_inputs,
+                **kwargs,
+            )
+
+    def _forward_impl(
+        self,
+        feats: dict[str, Tensor],
+        recycling_steps: int = 0,
+        num_sampling_steps: Optional[int] = None,
+        multiplicity_diffusion_train: int = 1,
+        diffusion_samples: int = 1,
+        run_confidence_sequentially: bool = False,
+        conformix: bool = False, # Sample using TDS
+        save_diff_inputs: bool = False, # For sweeps only
+        **kwargs,
+    ) -> dict[str, Tensor]:
         dict_out = {}
 
         # Compute input embeddings
         with torch.set_grad_enabled(
             self.training and self.structure_prediction_training
         ):
-            s_inputs = self.input_embedder(feats)
+            with time_stage("input_embedder"):
+                s_inputs = self.input_embedder(feats)
 
-            # Initialize the sequence and pairwise embeddings
-            s_init = self.s_init(s_inputs)
-            z_init = (
-                self.z_init_1(s_inputs)[:, :, None]
-                + self.z_init_2(s_inputs)[:, None, :]
-            )
-            relative_position_encoding = self.rel_pos(feats)
-            z_init = z_init + relative_position_encoding
-            z_init = z_init + self.token_bonds(feats["token_bonds"].float())
+                # Initialize the sequence and pairwise embeddings
+                s_init = self.s_init(s_inputs)
+                z_init = (
+                    self.z_init_1(s_inputs)[:, :, None]
+                    + self.z_init_2(s_inputs)[:, None, :]
+                )
+                relative_position_encoding = self.rel_pos(feats)
+                z_init = z_init + relative_position_encoding
+                z_init = z_init + self.token_bonds(feats["token_bonds"].float())
 
-            # Perform rounds of the pairwise stack
-            s = torch.zeros_like(s_init)
-            z = torch.zeros_like(z_init)
+                # Perform rounds of the pairwise stack
+                s = torch.zeros_like(s_init)
+                z = torch.zeros_like(z_init)
 
-            # Compute pairwise mask
-            mask = feats["token_pad_mask"].float()
-            pair_mask = mask[:, :, None] * mask[:, None, :]
+                # Compute pairwise mask
+                mask = feats["token_pad_mask"].float()
+                pair_mask = mask[:, :, None] * mask[:, None, :]
 
             for i in range(recycling_steps + 1):
                 with torch.set_grad_enabled(self.training and (i == recycling_steps)):
@@ -308,7 +335,8 @@ class Boltz1(LightningModule):
 
                     # Compute pairwise stack
                     if not self.no_msa:
-                        z = z + self.msa_module(z, s_inputs, feats)
+                        with time_stage("trunk.msa_module"):
+                            z = z + self.msa_module(z, s_inputs, feats)
 
                     # Revert to uncompiled version for validation
                     if self.is_pairformer_compiled and not self.training:
@@ -316,10 +344,12 @@ class Boltz1(LightningModule):
                     else:
                         pairformer_module = self.pairformer_module
 
-                    s, z = pairformer_module(s, z, mask=mask, pair_mask=pair_mask)
+                    with time_stage("trunk.pairformer"):
+                        s, z = pairformer_module(s, z, mask=mask, pair_mask=pair_mask)
 
-            pdistogram = self.distogram_module(z)
-            dict_out = {"pdistogram": pdistogram}
+            with time_stage("distogram"):
+                pdistogram = self.distogram_module(z)
+                dict_out = {"pdistogram": pdistogram}
 
         # Compute structure module 
         # training time
@@ -340,33 +370,35 @@ class Boltz1(LightningModule):
                 # assert diffusion_samples > 1, "diffusion_samples must be greater than 1 when using TDS"
                 if diffusion_samples < 5:
                     print("Warning: diffusion_samples is less than 5")
-                dict_out.update(
-                    self.structure_module.sample_twisted(
-                        s_trunk=s,
-                        z_trunk=z,
-                        s_inputs=s_inputs,
-                        feats=feats,
-                        relative_position_encoding=relative_position_encoding,
-                        num_sampling_steps=num_sampling_steps,
-                        atom_mask=feats["atom_pad_mask"],
-                        multiplicity=diffusion_samples,
-                        train_accumulate_token_repr=self.training,
+                with time_stage("diffusion.sample_twisted"):
+                    dict_out.update(
+                        self.structure_module.sample_twisted(
+                            s_trunk=s,
+                            z_trunk=z,
+                            s_inputs=s_inputs,
+                            feats=feats,
+                            relative_position_encoding=relative_position_encoding,
+                            num_sampling_steps=num_sampling_steps,
+                            atom_mask=feats["atom_pad_mask"],
+                            multiplicity=diffusion_samples,
+                            train_accumulate_token_repr=self.training,
+                        )
                     )
-                )
             else:
-                dict_out.update(
-                    self.structure_module.sample(
-                        s_trunk=s,
-                        z_trunk=z,
-                        s_inputs=s_inputs,
-                        feats=feats,
-                        relative_position_encoding=relative_position_encoding,
-                        num_sampling_steps=num_sampling_steps,
-                        atom_mask=feats["atom_pad_mask"],
-                        multiplicity=diffusion_samples,
-                        train_accumulate_token_repr=self.training,
+                with time_stage("diffusion.sample"):
+                    dict_out.update(
+                        self.structure_module.sample(
+                            s_trunk=s,
+                            z_trunk=z,
+                            s_inputs=s_inputs,
+                            feats=feats,
+                            relative_position_encoding=relative_position_encoding,
+                            num_sampling_steps=num_sampling_steps,
+                            atom_mask=feats["atom_pad_mask"],
+                            multiplicity=diffusion_samples,
+                            train_accumulate_token_repr=self.training,
+                        )
                     )
-                )
 
         if save_diff_inputs:
             dict_out.update(
@@ -380,23 +412,24 @@ class Boltz1(LightningModule):
             )
 
         if self.confidence_prediction:
-            dict_out.update(
-                self.confidence_module(
-                    s_inputs=s_inputs.detach(),
-                    s=s.detach(),
-                    z=z.detach(),
-                    s_diffusion=(
-                        dict_out["diff_token_repr"]
-                        if self.confidence_module.use_s_diffusion
-                        else None
-                    ),
-                    x_pred=dict_out["sample_atom_coords"].detach(),
-                    feats=feats,
-                    pred_distogram_logits=dict_out["pdistogram"].detach(),
-                    multiplicity=diffusion_samples,
-                    run_sequentially=run_confidence_sequentially,
+            with time_stage("confidence_module"):
+                dict_out.update(
+                    self.confidence_module(
+                        s_inputs=s_inputs.detach(),
+                        s=s.detach(),
+                        z=z.detach(),
+                        s_diffusion=(
+                            dict_out["diff_token_repr"]
+                            if self.confidence_module.use_s_diffusion
+                            else None
+                        ),
+                        x_pred=dict_out["sample_atom_coords"].detach(),
+                        feats=feats,
+                        pred_distogram_logits=dict_out["pdistogram"].detach(),
+                        multiplicity=diffusion_samples,
+                        run_sequentially=run_confidence_sequentially,
+                    )
                 )
-            )
         if self.confidence_prediction and self.confidence_module.use_s_diffusion:
             dict_out.pop("diff_token_repr", None)
         return dict_out

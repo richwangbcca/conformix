@@ -27,6 +27,9 @@ Example Usage:
        --samples_per_target 5 \
        --twist_strength 20.0
 """
+from boltz.utils.profiler import begin_imports, end_imports, time_stage
+
+begin_imports(__name__)
 import argparse
 import sys
 from pathlib import Path
@@ -34,6 +37,8 @@ import numpy as np
 
 from boltz import run_untwisted, run_twisted
 from boltz.utils import cif_to_xtc
+
+end_imports(__name__)
 
 def get_sequence_length_from_fasta(fasta_path: Path) -> int:
     """Reads a FASTA file and returns the length of the first sequence."""
@@ -101,7 +106,8 @@ def main():
 
     # --- 2. Load Model ---
     print("\nLoading Boltz model...")
-    model_module = run_untwisted.load_model(cache=args.cache)
+    with time_stage("conformix.load_model", sync_cuda=False):
+        model_module = run_untwisted.load_model(cache=args.cache)
     print("Model loaded successfully.")
 
     # --- 3. Prepare Reference Structure ---
@@ -111,16 +117,17 @@ def main():
         ref_dir = args.out_dir / "default_reference"
         ref_dir.mkdir(exist_ok=True)
         
-        run_untwisted.predict.callback(
-            data=str(args.fasta_path),
-            out_dir=str(ref_dir),
-            model_module=model_module,
-            diffusion_samples=1,
-            output_format="mmcif",
-            accelerator=args.accelerator,
-            devices=args.devices,
-            cache=args.cache,
-        )
+        with time_stage("conformix.untwisted_ref"):
+            run_untwisted.predict.callback(
+                data=str(args.fasta_path),
+                out_dir=str(ref_dir),
+                model_module=model_module,
+                diffusion_samples=1,
+                output_format="mmcif",
+                accelerator=args.accelerator,
+                devices=args.devices,
+                cache=args.cache,
+            )
         
         # Find the generated file
         generated_files = list(ref_dir.rglob("*.cif"))
@@ -168,7 +175,8 @@ def main():
     print(f"\nStarting guided sampling with {len(twist_target_values)} target values...")
     print(f"Target RMSDs (Å): {[f'{v:.2f}' for v in twist_target_values]}")
     try:
-        run_twisted.predict.callback(**twisted_params)
+        with time_stage("conformix.twisted_sampling"):
+            run_twisted.predict.callback(**twisted_params)
         print("\nGuided sampling generation complete.")
         print(f"Results saved in: {args.out_dir}")
     except Exception as e:
@@ -180,9 +188,10 @@ def main():
     # --- 6. Filter generated samples ---
     print("\nFiltering samples for physicality and sorting by Principal Component 1")
     filter_out = str(args.out_dir / "final_filtered")
-    cif_to_xtc.process_all_cifs_to_single_output(
-            parent_dir=args.out_dir,
-            output_dir=filter_out)
+    with time_stage("conformix.cif_to_xtc", sync_cuda=False):
+        cif_to_xtc.process_all_cifs_to_single_output(
+                parent_dir=args.out_dir,
+                output_dir=filter_out)
     print("\nSamples filtered and sorted.")
     print(f"Results saved in: {filter_out}")
 

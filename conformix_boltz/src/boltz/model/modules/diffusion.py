@@ -41,6 +41,7 @@ from boltz.model.modules.utils import (
 from boltz.model.sampling import (
     mg_wrapper, feynman_kac_pf
 )
+from boltz.utils.profiler import time_stage
 
 
 class DiffusionModule(Module):
@@ -186,54 +187,59 @@ class DiffusionModule(Module):
         multiplicity=1,
         model_cache=None,
     ):
-        s, normed_fourier = self.single_conditioner(
-            times=times,
-            s_trunk=s_trunk.repeat_interleave(multiplicity, 0),
-            s_inputs=s_inputs.repeat_interleave(multiplicity, 0),
-        )
+        with time_stage("single_conditioner", detailed=True):
+            s, normed_fourier = self.single_conditioner(
+                times=times,
+                s_trunk=s_trunk.repeat_interleave(multiplicity, 0),
+                s_inputs=s_inputs.repeat_interleave(multiplicity, 0),
+            )
 
         if model_cache is None or len(model_cache) == 0:
-            z = self.pairwise_conditioner(
-                z_trunk=z_trunk, token_rel_pos_feats=relative_position_encoding
-            )
+            with time_stage("pairwise_conditioner", detailed=True):
+                z = self.pairwise_conditioner(
+                    z_trunk=z_trunk, token_rel_pos_feats=relative_position_encoding
+                )
         else:
             z = None
 
         # Compute Atom Attention Encoder and aggregation to coarse-grained tokens
-        a, q_skip, c_skip, p_skip, to_keys = self.atom_attention_encoder(
-            feats=feats,
-            s_trunk=s_trunk,
-            z=z,
-            r=r_noisy,
-            multiplicity=multiplicity,
-            model_cache=model_cache,
-        )
+        with time_stage("atom_attention_encoder", detailed=True):
+            a, q_skip, c_skip, p_skip, to_keys = self.atom_attention_encoder(
+                feats=feats,
+                s_trunk=s_trunk,
+                z=z,
+                r=r_noisy,
+                multiplicity=multiplicity,
+                model_cache=model_cache,
+            )
 
         # Full self-attention on token level
         a = a + self.s_to_a_linear(s)
 
         mask = feats["token_pad_mask"].repeat_interleave(multiplicity, 0)
-        a = self.token_transformer(
-            a,
-            mask=mask.float(),
-            s=s,
-            z=z,  # note z is not expanded with multiplicity until after bias is computed
-            multiplicity=multiplicity,
-            model_cache=model_cache,
-        )
+        with time_stage("token_transformer", detailed=True):
+            a = self.token_transformer(
+                a,
+                mask=mask.float(),
+                s=s,
+                z=z,  # note z is not expanded with multiplicity until after bias is computed
+                multiplicity=multiplicity,
+                model_cache=model_cache,
+            )
         a = self.a_norm(a)
 
         # Broadcast token activations to atoms and run Sequence-local Atom Attention
-        r_update = self.atom_attention_decoder(
-            a=a,
-            q=q_skip,
-            c=c_skip,
-            p=p_skip,
-            feats=feats,
-            multiplicity=multiplicity,
-            to_keys=to_keys,
-            model_cache=model_cache,
-        )
+        with time_stage("atom_attention_decoder", detailed=True):
+            r_update = self.atom_attention_decoder(
+                a=a,
+                q=q_skip,
+                c=c_skip,
+                p=p_skip,
+                feats=feats,
+                multiplicity=multiplicity,
+                to_keys=to_keys,
+                model_cache=model_cache,
+            )
 
         return {"r_update": r_update, "token_a": a}
 
@@ -502,7 +508,7 @@ class AtomDiffusion(Module):
             )            
             atom_coords_noisy = atom_coords + eps
 
-            with torch.no_grad():
+            with torch.no_grad(), time_stage("score_model_fwd"):
                 atom_coords_denoised, token_a = self.preconditioned_network_forward(
                     atom_coords_noisy,
                     t_hat,
@@ -529,15 +535,16 @@ class AtomDiffusion(Module):
                     )
 
             if self.alignment_reverse_diff:
-                with torch.autocast("cuda", enabled=False):
-                    atom_coords_noisy = weighted_rigid_align(
-                        atom_coords_noisy.float(),
-                        atom_coords_denoised.float(),
-                        atom_mask.float(),
-                        atom_mask.float(),
-                    )
+                with time_stage("rigid_align"):
+                    with torch.autocast("cuda", enabled=False):
+                        atom_coords_noisy = weighted_rigid_align(
+                            atom_coords_noisy.float(),
+                            atom_coords_denoised.float(),
+                            atom_mask.float(),
+                            atom_mask.float(),
+                        )
 
-                atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
+                    atom_coords_noisy = atom_coords_noisy.to(atom_coords_denoised)
 
             denoised_over_sigma = (atom_coords_noisy - atom_coords_denoised) / t_hat
             atom_coords_next = (

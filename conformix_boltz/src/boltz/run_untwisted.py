@@ -1,3 +1,6 @@
+from boltz.utils.profiler import begin_imports, end_imports, time_stage
+
+begin_imports(__name__)
 import pickle
 import urllib.request
 from dataclasses import asdict, dataclass
@@ -28,6 +31,8 @@ import shutil
 import yaml
 from Bio import SeqIO
 from io import StringIO
+
+end_imports(__name__)
 
 CCD_URL = "https://huggingface.co/boltz-community/boltz-1/resolve/main/ccd.pkl"
 MODEL_URL = (
@@ -404,8 +409,9 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
     predictions_dir.mkdir(parents=True, exist_ok=True)
 
     # Load CCD
-    with ccd_path.open("rb") as file:
-        ccd = pickle.load(file)  # noqa: S301
+    with time_stage("ccd_pickle_load", sync_cuda=False):
+        with ccd_path.open("rb") as file:
+            ccd = pickle.load(file)  # noqa: S301
 
     # Parse input data
     records: list[Record] = []
@@ -451,13 +457,14 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
         if to_generate:
             msg = f"Generating MSA for {path} with {len(to_generate)} protein entities."
             click.echo(msg)
-            compute_msa(
-                data=to_generate,
-                target_id=target_id,
-                msa_dir=msa_dir,
-                msa_server_url=msa_server_url,
-                msa_pairing_strategy=msa_pairing_strategy,
-            )
+            with time_stage("compute_msa_server", sync_cuda=False):
+                compute_msa(
+                    data=to_generate,
+                    target_id=target_id,
+                    msa_dir=msa_dir,
+                    msa_server_url=msa_server_url,
+                    msa_pairing_strategy=msa_pairing_strategy,
+                )
     
             # Create backup and prepare path conversion
             backup_path = path.parent / f"{path.stem}_no-msa{path.suffix}"
@@ -545,20 +552,21 @@ def process_inputs(  # noqa: C901, PLR0912, PLR0915
             processed = processed_msa_dir / f"{target_id}_{msa_idx}.npz"
             msa_id_map[msa_id] = f"{target_id}_{msa_idx}"
             if not processed.exists():
-                # Parse A3M
-                if msa_path.suffix == ".a3m":
-                    msa: MSA = parse_a3m(
-                        msa_path,
-                        taxonomy=None,
-                        max_seqs=max_msa_seqs,
-                    )
-                elif msa_path.suffix == ".csv":
-                    msa: MSA = parse_csv(msa_path, max_seqs=max_msa_seqs)
-                else:
-                    msg = f"MSA file {msa_path} not supported, only a3m or csv."
-                    raise RuntimeError(msg)
+                with time_stage("parse_and_dump_msa", sync_cuda=False):
+                    # Parse A3M
+                    if msa_path.suffix == ".a3m":
+                        msa: MSA = parse_a3m(
+                            msa_path,
+                            taxonomy=None,
+                            max_seqs=max_msa_seqs,
+                        )
+                    elif msa_path.suffix == ".csv":
+                        msa: MSA = parse_csv(msa_path, max_seqs=max_msa_seqs)
+                    else:
+                        msg = f"MSA file {msa_path} not supported, only a3m or csv."
+                        raise RuntimeError(msg)
 
-                msa.dump(processed)
+                    msa.dump(processed)
 
         # Modify records to point to processed MSA
         for c in target.record.chains:
@@ -854,14 +862,15 @@ def predict(
 
     # Process inputs
     ccd_path = cache / "ccd.pkl"
-    process_inputs(
-        data=data,
-        out_dir=out_dir,
-        ccd_path=ccd_path,
-        use_msa_server=use_msa_server,
-        msa_server_url=msa_server_url,
-        msa_pairing_strategy=msa_pairing_strategy,
-    )
+    with time_stage("untwisted.process_inputs", sync_cuda=False):
+        process_inputs(
+            data=data,
+            out_dir=out_dir,
+            ccd_path=ccd_path,
+            use_msa_server=use_msa_server,
+            msa_server_url=msa_server_url,
+            msa_pairing_strategy=msa_pairing_strategy,
+        )
 
     # Load processed data
     processed_dir = out_dir / "processed"
@@ -892,14 +901,15 @@ def predict(
         "write_full_pde": write_full_pde,
     }
     if not model_module:
-        model_module: Boltz1 = Boltz1.load_from_checkpoint(
-            checkpoint,
-            strict=True,
-            predict_args=predict_args,
-            map_location="cpu",
-            diffusion_process_args=asdict(BoltzDiffusionParams()),
-            ema=False,
-        )
+        with time_stage("untwisted.load_checkpoint", sync_cuda=False):
+            model_module: Boltz1 = Boltz1.load_from_checkpoint(
+                checkpoint,
+                strict=True,
+                predict_args=predict_args,
+                map_location="cpu",
+                diffusion_process_args=asdict(BoltzDiffusionParams()),
+                ema=False,
+            )
     model_module.eval()
 
     # Create prediction writer
@@ -919,11 +929,12 @@ def predict(
     )
 
     # Compute predictions
-    trainer.predict(
-        model_module,
-        datamodule=data_module,
-        return_predictions=False,
-    )
+    with time_stage("untwisted.trainer_predict"):
+        trainer.predict(
+            model_module,
+            datamodule=data_module,
+            return_predictions=False,
+        )
 
     return data_path
 
