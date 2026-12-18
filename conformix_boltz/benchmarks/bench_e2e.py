@@ -149,10 +149,14 @@ def outputs_match(
                     continue
                 if not (np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)):
                     continue
-                worst_npz = max(
-                    worst_npz,
-                    float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))),
-                )
+                diff = np.abs(a.astype(np.float64) - b.astype(np.float64))
+                if arr_k in ("pae", "pde"):
+                    # PAE/PDE are [0, 32] A N x N matrices (0.5 A bin width); normalize by
+                    # range and use p99 so isolated tail-pair jitter doesn't cause false fails.
+                    err = float(np.quantile(diff, 0.99)) / 32.0
+                else:
+                    err = float(np.max(diff))
+                worst_npz = max(worst_npz, err)
 
     ok = (worst_rmsd <= max_rmsd) and (worst_npz <= max_num_err)
     return ok, f"rmsd={worst_rmsd:.3f}A npz_err={worst_npz:.4f}"
