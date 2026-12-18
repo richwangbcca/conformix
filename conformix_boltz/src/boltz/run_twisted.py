@@ -746,7 +746,7 @@ def predict(
         msg = "Running on CPU, this will be slow. Consider using a GPU."
         click.echo(msg)
 
-    torch.set_float32_matmul_precision("highest")
+    torch.set_float32_matmul_precision("high")
 
     if seed is not None:
         seed_everything(seed)
